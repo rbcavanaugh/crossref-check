@@ -1,0 +1,5 @@
+# Copy this file to .Renviron and fill in your email.
+# This registers you with Crossref's polite pool (higher rate limits).
+# Run usethis::edit_r_environ() to open your .Renviron for editing.
+
+CROSSREF_EMAIL=your@email.com

@@ -1,0 +1,299 @@
+library(shiny)
+library(DT)          # install.packages("DT")
+library(rcrossref)   # install.packages("rcrossref")
+
+# polite pool: higher rate limits from Crossref
+# set CROSSREF_EMAIL in your .Renviron file (run usethis::edit_r_environ() to open it)
+options(rcrossref_email = Sys.getenv("CROSSREF_EMAIL"))
+
+doi_clean        <- function(x) gsub("[.,;:)>\"']+$", "", trimws(x))
+doi_valid_format <- function(x) grepl("^10\\.\\d{4,9}/[-._;()/:A-Za-z0-9]+$", x)
+
+# --- helpers ----------------------------------------------------------------
+
+split_refs <- function(text) {
+  refs <- strsplit(text, "\n")[[1]]
+  refs <- trimws(refs)
+  refs[nchar(refs) > 20]
+}
+
+extract_doi <- function(ref) {
+  # whitelist from Crossref's own recommended pattern: 10.NNNN/suffix
+  # suffix allows [-._;()/:A-Za-z0-9] — covers 74.4M of 74.9M Crossref DOIs
+  m <- regmatches(ref, regexpr(
+    "(?:(?:https?://)?(?:dx\\.)?doi\\.org/|doi:\\s*)(10\\.\\d{4,9}/[-._;()/:A-Za-z0-9]+)",
+    ref, perl = TRUE
+  ))
+  if (length(m) == 0)
+    m <- regmatches(ref, regexpr("10\\.\\d{4,9}/[-._;()/:A-Za-z0-9]+", ref))
+  if (length(m) == 0) return(NA_character_)
+  doi_clean(sub(".*?(10\\.\\d{4,9}/.*)", "\\1", m, perl = TRUE))
+}
+
+safe_col <- function(cr, col) {
+  v <- cr[[col]]
+  if (is.null(v) || length(v) == 0) NA_character_ else as.character(v[[1]])
+}
+
+short_ref <- function(ref) {
+  if (nchar(ref) > 90) paste0(substr(ref, 1, 87), "...") else ref
+}
+
+make_row <- function(ref, status, cr_doi = NA_character_,
+                     cr_title = NA_character_, score = NA_real_) {
+  data.frame(
+    Reference   = ref,
+    Status      = status,
+    CR_DOI      = cr_doi,
+    CR_Title    = cr_title,
+    Score       = score,
+    stringsAsFactors = FALSE
+  )
+}
+
+# --- ui ---------------------------------------------------------------------
+
+ui <- fluidPage(
+  tags$style(HTML(".container-fluid { padding-left: 5%; padding-right: 5%; padding-top: 2%; }")),
+  titlePanel("Manuscript Reference Checker"),
+  textAreaInput("refs", NULL,
+                width = "100%", rows = 12,
+                placeholder = "Paste references here, one per line."),
+  actionButton("check", "Check References", class = "btn-primary"),
+  downloadButton("download", "Download CSV"),
+  checkboxInput("doi_only", "Skip references without a DOI (faster)", value = FALSE),
+  uiOutput("instructions"),
+  hr(),
+  uiOutput("summary"),
+  DTOutput("results")
+)
+
+# --- server -----------------------------------------------------------------
+
+server <- function(input, output, session) {
+
+  has_results <- reactiveVal(FALSE)
+  observeEvent(input$check, has_results(FALSE))
+  observeEvent(results(),   has_results(TRUE))
+
+  output$instructions <- renderUI({
+    if (has_results()) return(NULL)
+    tags$div(style = "margin-top:10px; color:#555;",
+      tags$b("How to paste your reference list:"),
+      tags$ul(
+        tags$li("Paste one reference per line — numbered lists are fine"),
+        tags$li("DOIs are extracted automatically in any common format:",
+          tags$code("doi:10.xxxx/xxx"),
+          ", ",
+          tags$code("https://doi.org/10.xxxx/xxx"),
+          ", or a bare ",
+          tags$code("10.xxxx/xxx")),
+        tags$li("References without a DOI will be searched by author, title, and year"),
+        tags$li("Tick ", tags$em("Skip references without a DOI"), " to check only DOI-bearing references — faster for large lists")
+      ),
+      tags$br(),
+      tags$b("How it works:"),
+      tags$ul(
+        tags$li("DOIs are extracted from each reference using a regex pattern based on ", tags$a("Crossref's own specification", href = "https://www.crossref.org/blog/dois-and-matching-regular-expressions/", target = "_blank")),
+        tags$li("Each DOI is looked up directly via the ", tags$a("Crossref REST API", href = "https://api.crossref.org", target = "_blank"), " and confirmed against the returned record"),
+        tags$li("References without a DOI are searched by full citation text; the best match is returned with a relevance score — above 95 flagged as a possible match, 80–95 as low confidence, below 80 as not verified"),
+        tags$li(tags$b("Incorrect DOI"), " is flagged when a cited DOI fails to resolve but a high-confidence text match exists — a common pattern in AI-hallucinated references")
+      )
+    )
+  })
+
+  results <- eventReactive(input$check, {
+    req(input$refs, nchar(trimws(input$refs)) > 0)
+
+    refs <- split_refs(input$refs)
+    shiny::validate(need(length(refs) > 0, "No references detected."))
+
+    dois  <- vapply(refs, extract_doi, character(1))
+    valid <- !is.na(dois) & doi_valid_format(dois)
+    n_doi    <- sum(valid)
+    n_search <- sum(!valid)
+
+    withProgress(message = "Starting...", value = 0, {
+
+      # --- 1. DOI lookups (individual calls with rate limiting) ---------------
+      batch      <- NULL
+      found_dois <- character(0)
+      if (n_doi > 0) {
+        valid_dois <- unname(dois[valid])
+        doi_cache  <- list()
+        for (i in seq_along(valid_dois)) {
+          d <- valid_dois[i]
+          setProgress(0.5 * i / n_doi,
+                      message = paste("Looking up DOI", i, "of", n_doi),
+                      detail  = d)
+          Sys.sleep(0.2)
+          res <- tryCatch(cr_works(dois = d)$data, error = function(e) {
+            if (grepl("429", conditionMessage(e))) {
+              Sys.sleep(5)
+              tryCatch(cr_works(dois = d)$data, error = function(e2) NULL)
+            }
+          })
+          if (!is.null(res) && nrow(res) > 0) doi_cache[[tolower(d)]] <- res[1, , drop = FALSE]
+        }
+        found_dois <- names(doi_cache)
+        n_found    <- length(found_dois)
+        setProgress(0.5,
+                    message = paste("DOI lookup complete —", n_found, "of", n_doi, "found"),
+                    detail  = if (n_search > 0) paste(n_search, "references still need text search") else "Assembling results...")
+      }
+
+      # --- 2. per-ref assembly -----------------------------------------------
+      search_i <- 0
+      rows <- lapply(seq_along(refs), function(i) {
+        ref <- refs[i]
+        doi <- dois[i]
+
+        if (valid[i]) {
+          cached <- doi_cache[[tolower(doi)]]
+          if (!is.null(cached)) {
+            make_row(ref, "DOI valid",
+                     cr_doi   = safe_col(cached, "doi"),
+                     cr_title = safe_col(cached, "title"))
+          } else {
+            # DOI not found — run text search to check for hallucinated DOI
+            Sys.sleep(0.2)
+            cr <- tryCatch(cr_works(query = ref, limit = 1)$data, error = function(e) NULL)
+            if (!is.null(cr) && nrow(cr) > 0) {
+              s <- suppressWarnings(as.numeric(safe_col(cr, "score")))
+              if (!is.na(s) && s > 90) {
+                make_row(ref, "Incorrect DOI",
+                         cr_doi   = safe_col(cr, "doi"),
+                         cr_title = safe_col(cr, "title"),
+                         score    = s)
+              } else {
+                make_row(ref, "DOI not found", score = s)
+              }
+            } else {
+              make_row(ref, "DOI not found")
+            }
+          }
+        } else if (isTRUE(input$doi_only)) {
+          make_row(ref, "No DOI — skipped")
+        } else {
+          search_i <<- search_i + 1
+          setProgress(0.5 + 0.5 * search_i / max(n_search, 1),
+                      message = paste("Text searching reference", search_i, "of", n_search),
+                      detail  = short_ref(ref))
+          Sys.sleep(0.1)
+          cr <- tryCatch({
+            res <- cr_works(query = ref, limit = 1)
+            if (is.null(res)) NULL else res$data
+          }, error = function(e) {
+            if (grepl("429", conditionMessage(e))) {
+              Sys.sleep(5)
+              tryCatch(cr_works(query = ref, limit = 1)$data, error = function(e2) NULL)
+            }
+          })
+          if (!is.null(cr) && nrow(cr) > 0) {
+            s <- suppressWarnings(as.numeric(safe_col(cr, "score")))
+            if (!is.na(s) && s < 80) {
+              make_row(ref, "No DOI — not verified", score = s)
+            } else {
+              status <- if (is.na(s) || s > 95) "Possible text match" else
+                                                 "Low confidence match"
+              make_row(ref, status,
+                       cr_doi   = safe_col(cr, "doi"),
+                       cr_title = safe_col(cr, "title"),
+                       score    = s)
+            }
+          } else {
+            make_row(ref, "No DOI — not verified")
+          }
+        }
+      })
+    })
+
+    do.call(rbind, rows)
+  })
+
+  output$summary <- renderUI({
+    df <- results()
+    n  <- nrow(df)
+    pct <- function(k) paste0(k, " (", round(100 * k / n), "%)")
+
+    n_doi_valid  <- sum(df$Status == "DOI valid")
+    n_possible   <- sum(df$Status == "Possible text match")
+    n_low        <- sum(df$Status == "Low confidence match")
+    n_incorrect  <- sum(df$Status == "Incorrect DOI")
+    n_notfound   <- sum(df$Status == "DOI not found")
+    n_noDOI      <- sum(df$Status == "No DOI — not verified")
+    n_skipped    <- sum(df$Status == "No DOI — skipped")
+
+    headline <- if (n_incorrect > 0) {
+      list(label = "RED FLAGS DETECTED", color = "#cc0000")
+    } else if (n_notfound > 0 || n_low > 0) {
+      list(label = "REQUIRES ATTENTION", color = "#b38600")
+    } else {
+      list(label = "HEALTHY",            color = "#2a7a2a")
+    }
+
+
+    bold <- function(text, color) tags$b(text, style = paste0("color:", color))
+
+    tags$div(
+      tags$p(style = "text-align:center; font-size:1.2em; margin-bottom:8px;",
+        "References: ",
+        tags$b(headline$label, style = paste0("color:", headline$color))
+      ),
+    tags$p(style = "font-size:1.05em; margin-bottom:12px;",
+      n, " references checked. ",
+      bold(pct(n_doi_valid),  "#2a7a2a"), " confirmed via DOI. ",
+      bold(pct(n_possible),   "#b38600"), " possible text matches (verify manually). ",
+      bold(pct(n_low),        "#cc6600"), " low confidence matches. ",
+      bold(pct(n_incorrect),  "#cc0000"), " incorrect DOI — possible hallucination. ",
+      bold(pct(n_notfound),   "#cc0000"), " DOI not found. ",
+      bold(pct(n_noDOI),      "#b38600"), " no DOI — could not verify. ",
+      if (n_skipped > 0) bold(paste0(n_skipped, " skipped (no DOI)."), "#888888")
+    )
+    )
+  })
+
+  output$download <- downloadHandler(
+    filename = function() paste0("references_", Sys.Date(), ".csv"),
+    content  = function(file) write.csv(results(), file, row.names = FALSE)
+  )
+
+  output$results <- renderDT({
+    df <- results()
+    df$Score <- NULL
+    names(df)[names(df) == "Reference"] <- "Original Reference"
+    names(df)[names(df) == "CR_Title"]  <- "crossref.org title"
+    names(df)[names(df) == "CR_DOI"]   <- "crossref.org DOI"
+    priority <- c(
+      "Incorrect DOI"        = 1,
+      "DOI not found"        = 2,
+      "Low confidence match" = 3,
+      "No DOI — not verified"= 4,
+      "No DOI — skipped"     = 5,
+      "Possible text match"  = 6,
+      "DOI valid"            = 7
+    )
+    df <- df[order(priority[df$Status]), ]
+    df$Status <- factor(df$Status)
+    datatable(df, rownames = FALSE, filter = "top",
+              options = list(
+                pageLength = 50, dom = "tp",
+                columnDefs = list(
+                  list(width = "35%",  targets = 0),  # Original Reference
+                  list(width = "15%",  targets = 1),  # Status
+                  list(width = "15%",  targets = 2),  # CR_DOI
+                  list(width = "35%",  targets = 3)   # crossref.org title
+                )
+              )) |>
+      formatStyle(
+        "Status",
+        target = "row",
+        backgroundColor = styleEqual(
+          c("Incorrect DOI", "DOI not found", "Low confidence match", "No DOI — not verified", "Possible text match", "No DOI — skipped"),
+          c("#ffb3b3",       "#ffd6d6",       "#ffe0b3",              "#fffacc",               "#fffff0",            "#efefef")
+        )
+      )
+  })
+}
+
+shinyApp(ui, server)
