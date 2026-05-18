@@ -30,6 +30,15 @@ extract_doi <- function(ref) {
   doi_clean(sub(".*?(10\\.\\d{4,9}/.*)", "\\1", m, perl = TRUE))
 }
 
+title_overlap <- function(ref, cr_title) {
+  if (is.na(cr_title) || nchar(cr_title) < 10) return(NA_real_)
+  ref_words   <- tolower(strsplit(ref,      "\\W+")[[1]])
+  title_words <- tolower(strsplit(cr_title, "\\W+")[[1]])
+  title_words <- title_words[nchar(title_words) > 3]   # skip short/stop words
+  if (length(title_words) == 0) return(NA_real_)
+  round(mean(title_words %in% ref_words), 2)
+}
+
 safe_col <- function(cr, col) {
   v <- cr[[col]]
   if (is.null(v) || length(v) == 0) NA_character_ else as.character(v[[1]])
@@ -40,13 +49,15 @@ short_ref <- function(ref) {
 }
 
 make_row <- function(ref, status, cr_doi = NA_character_,
-                     cr_title = NA_character_, score = NA_real_) {
+                     cr_title = NA_character_, score = NA_real_,
+                     title_overlap = NA_real_) {
   data.frame(
-    Reference   = ref,
-    Status      = status,
-    CR_DOI      = cr_doi,
-    CR_Title    = cr_title,
-    Score       = score,
+    Reference     = ref,
+    Status        = status,
+    CR_DOI        = cr_doi,
+    CR_Title      = cr_title,
+    Score         = score,
+    Title_Overlap = title_overlap,
     stringsAsFactors = FALSE
   )
 }
@@ -151,9 +162,13 @@ server <- function(input, output, session) {
         if (valid[i]) {
           cached <- doi_cache[[tolower(doi)]]
           if (!is.null(cached)) {
-            make_row(ref, "DOI valid",
-                     cr_doi   = safe_col(cached, "doi"),
-                     cr_title = safe_col(cached, "title"))
+            cr_title <- safe_col(cached, "title")
+            overlap  <- title_overlap(ref, cr_title)
+            status   <- if (!is.na(overlap) && overlap < 0.5) "Title mismatch" else "DOI valid"
+            make_row(ref, status,
+                     cr_doi        = safe_col(cached, "doi"),
+                     cr_title      = cr_title,
+                     title_overlap = overlap)
           } else {
             # DOI not found — run text search to check for hallucinated DOI
             Sys.sleep(0.2)
@@ -217,6 +232,7 @@ server <- function(input, output, session) {
     pct <- function(k) paste0(k, " (", round(100 * k / n), "%)")
 
     n_doi_valid  <- sum(df$Status == "DOI valid")
+    n_mismatch   <- sum(df$Status == "Title mismatch")
     n_possible   <- sum(df$Status == "Possible text match")
     n_low        <- sum(df$Status == "Low confidence match")
     n_incorrect  <- sum(df$Status == "Incorrect DOI")
@@ -224,7 +240,7 @@ server <- function(input, output, session) {
     n_noDOI      <- sum(df$Status == "No DOI — not verified")
     n_skipped    <- sum(df$Status == "No DOI — skipped")
 
-    headline <- if (n_incorrect > 0) {
+    headline <- if (n_incorrect > 0 || n_mismatch > 0) {
       list(label = "RED FLAGS DETECTED", color = "#cc0000")
     } else if (n_notfound > 0 || n_low > 0) {
       list(label = "REQUIRES ATTENTION", color = "#b38600")
@@ -242,13 +258,14 @@ server <- function(input, output, session) {
       ),
     tags$p(style = "font-size:1.05em; margin-bottom:12px;",
       n, " references checked. ",
+      if (n_skipped > 0) tagList(bold(paste0(n_skipped, " skipped (no DOI)."), "#888888"), " "),
       bold(pct(n_doi_valid),  "#2a7a2a"), " confirmed via DOI. ",
       bold(pct(n_possible),   "#b38600"), " possible text matches (verify manually). ",
       bold(pct(n_low),        "#cc6600"), " low confidence matches. ",
-      bold(pct(n_incorrect),  "#cc0000"), " incorrect DOI — possible hallucination. ",
-      bold(pct(n_notfound),   "#cc0000"), " DOI not found. ",
       bold(pct(n_noDOI),      "#b38600"), " no DOI — could not verify. ",
-      if (n_skipped > 0) bold(paste0(n_skipped, " skipped (no DOI)."), "#888888")
+      bold(pct(n_notfound),   "#cc0000"), " DOI not found. ",
+      if (n_mismatch > 0) tagList(bold(pct(n_mismatch), "#cc0000"), " DOI valid but title mismatch. "),
+      bold(pct(n_incorrect),  "#cc0000"), " incorrect DOI — possible hallucination."
     )
     )
   })
@@ -260,18 +277,20 @@ server <- function(input, output, session) {
 
   output$results <- renderDT({
     df <- results()
-    df$Score <- NULL
+    df$Score         <- NULL
+    df$Title_Overlap <- NULL
     names(df)[names(df) == "Reference"] <- "Original Reference"
     names(df)[names(df) == "CR_Title"]  <- "crossref.org title"
     names(df)[names(df) == "CR_DOI"]   <- "crossref.org DOI"
     priority <- c(
       "Incorrect DOI"        = 1,
-      "DOI not found"        = 2,
-      "Low confidence match" = 3,
-      "No DOI — not verified"= 4,
-      "No DOI — skipped"     = 5,
-      "Possible text match"  = 6,
-      "DOI valid"            = 7
+      "Title mismatch"       = 2,
+      "DOI not found"        = 3,
+      "Low confidence match" = 4,
+      "No DOI — not verified"= 5,
+      "No DOI — skipped"     = 6,
+      "Possible text match"  = 7,
+      "DOI valid"            = 8
     )
     df <- df[order(priority[df$Status]), ]
     df$Status <- factor(df$Status)
@@ -289,8 +308,8 @@ server <- function(input, output, session) {
         "Status",
         target = "row",
         backgroundColor = styleEqual(
-          c("Incorrect DOI", "DOI not found", "Low confidence match", "No DOI — not verified", "Possible text match", "No DOI — skipped"),
-          c("#ffb3b3",       "#ffd6d6",       "#ffe0b3",              "#fffacc",               "#fffff0",            "#efefef")
+          c("Incorrect DOI", "Title mismatch", "DOI not found", "Low confidence match", "No DOI — not verified", "Possible text match", "No DOI — skipped"),
+          c("#ffb3b3",       "#ffb3b3",        "#ffd6d6",       "#ffe0b3",              "#fffacc",               "#fffff0",            "#efefef")
         )
       )
   })
