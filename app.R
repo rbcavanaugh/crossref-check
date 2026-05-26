@@ -1,6 +1,8 @@
 library(shiny)
 library(DT)          # install.packages("DT")
 library(rcrossref)   # install.packages("rcrossref")
+library(openxlsx)    # install.packages("openxlsx")
+library(shinyjs)     # install.packages("shinyjs")
 
 # polite pool: higher rate limits from Crossref
 # set CROSSREF_EMAIL in your .Renviron file (run usethis::edit_r_environ() to open it)
@@ -19,7 +21,7 @@ split_refs <- function(text) {
 
 extract_doi <- function(ref) {
   # whitelist from Crossref's own recommended pattern: 10.NNNN/suffix
-  # suffix allows [-._;()/:A-Za-z0-9] — covers 74.4M of 74.9M Crossref DOIs
+  # suffix allows [-._;()/:A-Za-z0-9] - covers 74.4M of 74.9M Crossref DOIs
   m <- regmatches(ref, regexpr(
     "(?:(?:https?://)?(?:dx\\.)?doi\\.org/|doi:\\s*)(10\\.\\d{4,9}/[-._;()/:A-Za-z0-9]+)",
     ref, perl = TRUE
@@ -65,13 +67,15 @@ make_row <- function(ref, status, cr_doi = NA_character_,
 # --- ui ---------------------------------------------------------------------
 
 ui <- fluidPage(
+  useShinyjs(),
   tags$style(HTML(".container-fluid { padding-left: 5%; padding-right: 5%; padding-top: 2%; }")),
   titlePanel("Manuscript Reference Checker"),
   textAreaInput("refs", NULL,
                 width = "100%", rows = 12,
                 placeholder = "Paste references here, one per line."),
   actionButton("check", "Check References", class = "btn-primary"),
-  downloadButton("download", "Download CSV"),
+  disabled(downloadButton("download",       "Download CSV")),
+  disabled(downloadButton("download_excel", "Download Excel")),
   checkboxInput("doi_only", "Skip references without a DOI (faster)", value = FALSE),
   uiOutput("instructions"),
   hr(),
@@ -84,15 +88,15 @@ ui <- fluidPage(
 server <- function(input, output, session) {
 
   has_results <- reactiveVal(FALSE)
-  observeEvent(input$check, has_results(FALSE))
-  observeEvent(results(),   has_results(TRUE))
+  observeEvent(input$check, { has_results(FALSE); disable("download"); disable("download_excel") })
+  observeEvent(results(),   { has_results(TRUE);  enable("download");  enable("download_excel") })
 
   output$instructions <- renderUI({
     if (has_results()) return(NULL)
     tags$div(style = "margin-top:10px; color:#555;",
       tags$b("How to paste your reference list:"),
       tags$ul(
-        tags$li("Paste one reference per line — numbered lists are fine"),
+        tags$li("Paste one reference per line - numbered lists are fine"),
         tags$li("DOIs are extracted automatically in any common format:",
           tags$code("doi:10.xxxx/xxx"),
           ", ",
@@ -100,15 +104,15 @@ server <- function(input, output, session) {
           ", or a bare ",
           tags$code("10.xxxx/xxx")),
         tags$li("References without a DOI will be searched by author, title, and year"),
-        tags$li("Tick ", tags$em("Skip references without a DOI"), " to check only DOI-bearing references — faster for large lists")
+        tags$li("Tick ", tags$em("Skip references without a DOI"), " to check only DOI-bearing references - faster for large lists")
       ),
       tags$br(),
       tags$b("How it works:"),
       tags$ul(
         tags$li("DOIs are extracted from each reference using a regex pattern based on ", tags$a("Crossref's own specification", href = "https://www.crossref.org/blog/dois-and-matching-regular-expressions/", target = "_blank")),
         tags$li("Each DOI is looked up directly via the ", tags$a("Crossref REST API", href = "https://api.crossref.org", target = "_blank"), " and confirmed against the returned record"),
-        tags$li("References without a DOI are searched by full citation text; the best match is returned with a relevance score — above 95 flagged as a possible match, 80–95 as low confidence, below 80 as not verified"),
-        tags$li(tags$b("Incorrect DOI"), " is flagged when a cited DOI fails to resolve but a high-confidence text match exists — a common pattern in AI-hallucinated references")
+        tags$li("References without a DOI are searched by full citation text; the best match is returned with a relevance score - above 95 flagged as a possible match, 80–95 as low confidence, below 80 as not verified"),
+        tags$li(tags$b("Incorrect DOI"), " is flagged when a cited DOI fails to resolve but a high-confidence text match exists - a common pattern in AI-hallucinated references")
       )
     )
   })
@@ -149,7 +153,7 @@ server <- function(input, output, session) {
         found_dois <- names(doi_cache)
         n_found    <- length(found_dois)
         setProgress(0.5,
-                    message = paste("DOI lookup complete —", n_found, "of", n_doi, "found"),
+                    message = paste("DOI lookup complete -", n_found, "of", n_doi, "found"),
                     detail  = if (n_search > 0) paste(n_search, "references still need text search") else "Assembling results...")
       }
 
@@ -170,7 +174,7 @@ server <- function(input, output, session) {
                      cr_title      = cr_title,
                      title_overlap = overlap)
           } else {
-            # DOI not found — run text search to check for hallucinated DOI
+            # DOI not found - run text search to check for hallucinated DOI
             Sys.sleep(0.2)
             cr <- tryCatch(cr_works(query = ref, limit = 1)$data, error = function(e) NULL)
             if (!is.null(cr) && nrow(cr) > 0) {
@@ -188,7 +192,7 @@ server <- function(input, output, session) {
             }
           }
         } else if (isTRUE(input$doi_only)) {
-          make_row(ref, "No DOI — skipped")
+          make_row(ref, "No DOI - skipped")
         } else {
           search_i <<- search_i + 1
           setProgress(0.5 + 0.5 * search_i / max(n_search, 1),
@@ -207,7 +211,7 @@ server <- function(input, output, session) {
           if (!is.null(cr) && nrow(cr) > 0) {
             s <- suppressWarnings(as.numeric(safe_col(cr, "score")))
             if (!is.na(s) && s < 80) {
-              make_row(ref, "No DOI — not verified", score = s)
+              make_row(ref, "No DOI - not verified", score = s)
             } else {
               status <- if (is.na(s) || s > 95) "Possible text match" else
                                                  "Low confidence match"
@@ -217,7 +221,7 @@ server <- function(input, output, session) {
                        score    = s)
             }
           } else {
-            make_row(ref, "No DOI — not verified")
+            make_row(ref, "No DOI - not verified")
           }
         }
       })
@@ -237,8 +241,8 @@ server <- function(input, output, session) {
     n_low        <- sum(df$Status == "Low confidence match")
     n_incorrect  <- sum(df$Status == "Incorrect DOI")
     n_notfound   <- sum(df$Status == "DOI not found")
-    n_noDOI      <- sum(df$Status == "No DOI — not verified")
-    n_skipped    <- sum(df$Status == "No DOI — skipped")
+    n_noDOI      <- sum(df$Status == "No DOI - not verified")
+    n_skipped    <- sum(df$Status == "No DOI - skipped")
 
     headline <- if (n_incorrect > 0 || n_mismatch > 0) {
       list(label = "RED FLAGS DETECTED", color = "#cc0000")
@@ -262,17 +266,79 @@ server <- function(input, output, session) {
       bold(pct(n_doi_valid),  "#2a7a2a"), " confirmed via DOI. ",
       bold(pct(n_possible),   "#b38600"), " possible text matches (verify manually). ",
       bold(pct(n_low),        "#cc6600"), " low confidence matches. ",
-      bold(pct(n_noDOI),      "#b38600"), " no DOI — could not verify. ",
+      bold(pct(n_noDOI),      "#b38600"), " no DOI - could not verify. ",
       bold(pct(n_notfound),   "#cc0000"), " DOI not found. ",
       if (n_mismatch > 0) tagList(bold(pct(n_mismatch), "#cc0000"), " DOI valid but title mismatch. "),
-      bold(pct(n_incorrect),  "#cc0000"), " incorrect DOI — possible hallucination."
+      bold(pct(n_incorrect),  "#cc0000"), " incorrect DOI - possible hallucination."
     )
     )
   })
 
+  # shared prep for both downloads
+  download_df <- reactive({
+    df <- results()
+    priority <- c(
+      "Incorrect DOI"        = 1,
+      "Title mismatch"       = 2,
+      "DOI not found"        = 3,
+      "Low confidence match" = 4,
+      "No DOI — not verified"= 5,
+      "No DOI — skipped"     = 6,
+      "Possible text match"  = 7,
+      "DOI valid"            = 8
+    )
+    df <- df[order(priority[df$Status]), ]
+    names(df)[names(df) == "Reference"] <- "Original Reference"
+    names(df)[names(df) == "CR_DOI"]   <- "crossref.org DOI"
+    names(df)[names(df) == "CR_Title"] <- "crossref.org title"
+    df
+  })
+
   output$download <- downloadHandler(
     filename = function() paste0("references_", Sys.Date(), ".csv"),
-    content  = function(file) write.csv(results(), file, row.names = FALSE)
+    content  = function(file) write.csv(download_df(), file, row.names = FALSE)
+  )
+
+  output$download_excel <- downloadHandler(
+    filename = function() paste0("references_", Sys.Date(), ".xlsx"),
+    content  = function(file) {
+      df <- download_df()
+
+      status_colors <- c(
+        "Incorrect DOI"        = "#ffb3b3",
+        "Title mismatch"       = "#ffb3b3",
+        "DOI not found"        = "#ffd6d6",
+        "Low confidence match" = "#ffe0b3",
+        "No DOI — not verified"= "#fffacc",
+        "Possible text match"  = "#fffff0",
+        "No DOI — skipped"     = "#efefef"
+      )
+
+      wb  <- createWorkbook()
+      addWorksheet(wb, "References")
+      writeData(wb, "References", df)
+
+      # header style
+      addStyle(wb, "References",
+               createStyle(textDecoration = "bold", fgFill = "#d9d9d9",
+                           border = "Bottom", wrapText = FALSE),
+               rows = 1, cols = seq_len(ncol(df)), gridExpand = TRUE)
+
+      # row styles by status
+      status_col <- which(names(df) == "Status")
+      for (i in seq_len(nrow(df))) {
+        color <- status_colors[df$Status[i]]
+        if (!is.na(color)) {
+          addStyle(wb, "References",
+                   createStyle(fgFill = color),
+                   rows = i + 1, cols = seq_len(ncol(df)), gridExpand = TRUE,
+                   stack = TRUE)
+        }
+      }
+
+      setColWidths(wb, "References", cols = seq_len(ncol(df)), widths = "auto")
+      saveWorkbook(wb, file, overwrite = TRUE)
+    }
   )
 
   output$results <- renderDT({
@@ -287,8 +353,8 @@ server <- function(input, output, session) {
       "Title mismatch"       = 2,
       "DOI not found"        = 3,
       "Low confidence match" = 4,
-      "No DOI — not verified"= 5,
-      "No DOI — skipped"     = 6,
+      "No DOI - not verified"= 5,
+      "No DOI - skipped"     = 6,
       "Possible text match"  = 7,
       "DOI valid"            = 8
     )
@@ -308,7 +374,7 @@ server <- function(input, output, session) {
         "Status",
         target = "row",
         backgroundColor = styleEqual(
-          c("Incorrect DOI", "Title mismatch", "DOI not found", "Low confidence match", "No DOI — not verified", "Possible text match", "No DOI — skipped"),
+          c("Incorrect DOI", "Title mismatch", "DOI not found", "Low confidence match", "No DOI - not verified", "Possible text match", "No DOI - skipped"),
           c("#ffb3b3",       "#ffb3b3",        "#ffd6d6",       "#ffe0b3",              "#fffacc",               "#fffff0",            "#efefef")
         )
       )
