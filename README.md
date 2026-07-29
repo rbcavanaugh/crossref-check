@@ -7,7 +7,7 @@ A Shiny app for checking reference lists against the Crossref API. Paste a refer
 1. Clone the repo and open `crossref-check.Rproj` in RStudio
 2. Install dependencies:
 ```r
-install.packages(c("shiny", "DT", "rcrossref"))
+install.packages(c("shiny", "DT", "rcrossref", "openxlsx", "shinyjs", "quarto", "tinytable"))
 ```
 3. Add your email to the Crossref polite pool:
 ```r

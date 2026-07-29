@@ -1,0 +1,104 @@
+---
+format:
+  typst:
+    papersize: us-letter
+    margin:
+      x: 2.5cm
+      y: 2.5cm
+    fontsize: 11pt
+params:
+  data_path:  ""
+  article_id: ""
+  date:       ""
+---
+
+```{r setup, include=FALSE}
+library(tinytable)
+
+df <- readRDS(params$data_path)
+
+section <- function(status) {
+  df[df$Status == status, c("Original Reference", "crossref.org DOI", "crossref.org title"), drop = FALSE]
+}
+has <- function(status) nrow(section(status)) > 0
+
+ref_table <- function(status) {
+  tt(section(status),
+     width = c(0.50, 0.25, 0.25),
+     notes = NULL) |>
+    style_tt(fontsize = 0.7) |>
+    style_tt(i = 0, bold = TRUE)
+}
+
+n_total   <- nrow(df)
+n_skipped <- sum(df$Status == "No DOI — skipped")
+n_flagged <- sum(df$Status %in% c("Incorrect DOI", "Title mismatch", "DOI not found", "Low confidence match"))
+n_clean   <- n_total - n_flagged - n_skipped
+```
+
+# Manuscript Reference Check Report
+
+**Date:** `r params$date`
+`r if (nchar(trimws(params$article_id)) > 0) paste0("**Name:** ", params$article_id)`
+
+#v(2em)
+
+## Methods
+
+Reference citations were checked against the [Crossref](https://crossref.org) database using the following procedure:
+
+- **DOI extraction**: DOIs were identified in each reference using a pattern based on [Crossref's own specification](https://www.crossref.org/blog/dois-and-matching-regular-expressions/), supporting all common formats (`doi:`, `https://doi.org/`, bare `10.xxxx/`).
+- **DOI lookup**: Each extracted DOI was queried directly against the Crossref REST API.
+- **Title verification**: Where a DOI was confirmed, the title returned by Crossref was compared to the reference text using word overlap. References where fewer than 50% of significant title words matched were flagged.
+- **Text search**: References without a DOI were searched by full citation text. Matches with a relevance score below 80 were treated as unverified.
+- **Hallucination detection**: References where the cited DOI failed to resolve but a high-confidence text search match exists are flagged as *Incorrect DOI* — a pattern commonly associated with AI-generated references.
+
+#v(2em)
+
+## Summary
+
+`r n_total` references were checked`r if (n_skipped > 0) paste0(" (", n_skipped, " skipped — no DOI provided)")`. **`r n_flagged`** raised one or more flags.
+
+#v(2em)
+
+`r if (has("Incorrect DOI")) "## Incorrect DOI — Possible Hallucination"`
+
+`r if (has("Incorrect DOI")) "The following references contain a DOI that does not resolve, but a high-confidence match was found in Crossref under a different DOI. This pattern is consistent with AI-generated citations."`
+
+```{r, echo=FALSE, eval=has("Incorrect DOI")}
+ref_table("Incorrect DOI")
+```
+
+`r if (has("Incorrect DOI")) "#v(2em)"`
+
+`r if (has("Title mismatch")) "## DOI Valid — Title Mismatch"`
+
+`r if (has("Title mismatch")) "The following DOIs resolved successfully, but fewer than half of the significant words in the Crossref title were found in the cited reference. The DOI may have been attached to the wrong paper."`
+
+```{r, echo=FALSE, eval=has("Title mismatch")}
+ref_table("Title mismatch")
+```
+
+`r if (has("Title mismatch")) "#v(2em)"`
+
+`r if (has("DOI not found")) "## DOI Not Found"`
+
+`r if (has("DOI not found")) "The following references contain a DOI that could not be resolved in Crossref and no high-confidence text match was found."`
+
+```{r, echo=FALSE, eval=has("DOI not found")}
+ref_table("DOI not found")
+```
+
+`r if (has("DOI not found")) "#v(2em)"`
+
+`r if (has("Low confidence match")) "## Low Confidence Match"`
+
+`r if (has("Low confidence match")) "The following references had no DOI. A text search returned a possible match with a relevance score between 80 and 95 — below the threshold for confident identification."`
+
+```{r, echo=FALSE, eval=has("Low confidence match")}
+ref_table("Low confidence match")
+```
+
+#v(2em)
+
+*The remaining `r n_clean` references did not raise any flags during automated checking. This does not confirm their accuracy — references should always be verified against the original source.*
